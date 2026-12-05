@@ -114,6 +114,50 @@ object BotToken {
  *   that group. This is what lets public-group members who are NOT 1:1
  *   contacts exchange messages.
  */
+/**
+ * v0.4 Kik Live transport hub. Live payloads (live_offer, live_answer,
+ * live_ice, live_chat, live_react) travel as ordinary relay envelopes,
+ * AES-256-GCM-encrypted with the per-stream live key (a raw AES key the
+ * host generates and the backend hands to anyone who can see the listing -
+ * so Live payloads are NOT end-to-end encrypted; see docs/PROTOCOL.md).
+ * Sync decrypts them during its inbox pass and queues them here; the Live
+ * screens drain the queue on their fast (~1s) poll loop. Payloads are
+ * never written to the message database.
+ */
+object LiveBus {
+
+    data class Event(val payload: JSONObject, val fromHash: String)
+
+    private val keys = mutableMapOf<String, String>() // liveId -> liveKeyB64
+    private val pending = mutableListOf<Event>()
+
+    @Synchronized
+    fun registerKey(liveId: String, keyB64: String) {
+        keys[liveId] = keyB64
+    }
+
+    @Synchronized
+    fun unregisterKey(liveId: String) {
+        keys.remove(liveId)
+        pending.removeAll { it.payload.optString("liveId") == liveId }
+    }
+
+    @Synchronized
+    fun snapshotKeys(): Map<String, String> = HashMap(keys)
+
+    @Synchronized
+    fun dispatch(payload: JSONObject, fromHash: String) {
+        if (pending.size < 500) pending += Event(payload, fromHash)
+    }
+
+    @Synchronized
+    fun drain(): List<Event> {
+        val out = pending.toList()
+        pending.clear()
+        return out
+    }
+}
+
 object Sync {
 
     const val GROUP_INVITE_MARKER = "\u0001GROUP_INVITE:"
@@ -178,6 +222,56 @@ object Sync {
             .put("from", store.myKeyHash())
             .toString()
         return deliverPairwise(store, db, contact, id, wire)
+    }
+
+    // ---- v0.4 Kik Live ----
+
+    /** Sends one live payload (signaling, chat or reaction) to a single
+     *  participant, encrypted with the stream's live key. Not stored. */
+    fun sendLivePayload(context: Context, toHash: String, liveKeyB64: String, payload: JSONObject): Boolean {
+        return try {
+            val store = IdentityStore(context)
+            val sealed = Crypto.encrypt(Crypto.rawKeyB64(liveKeyB64), payload.toString())
+            RelayClient(store.relayUrl).send(
+                toHash = toHash,
+                fromHash = store.myKeyHash(),
+                nonceB64 = Crypto.b64(sealed.nonce),
+                ciphertextB64 = Crypto.b64(sealed.ciphertext),
+            )
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** Broadcasts a live payload to several participants (chat / reactions). */
+    fun sendLiveBroadcast(context: Context, toHashes: List<String>, liveKeyB64: String, payload: JSONObject) {
+        val store = IdentityStore(context)
+        val myHash = store.myKeyHash()
+        for (to in toHashes.distinct()) {
+            if (to != myHash) sendLivePayload(context, to, liveKeyB64, payload)
+        }
+    }
+
+    /** Tries the registered live keys on this envelope. Returns true if it
+     *  was a live payload (dispatched to LiveBus, never stored). */
+    private fun tryLiveDecrypt(env: Envelope): Boolean {
+        val keys = LiveBus.snapshotKeys()
+        if (keys.isEmpty()) return false
+        val nonce = try { Crypto.unb64(env.nonceB64) } catch (e: Exception) { return false }
+        val ct = try { Crypto.unb64(env.ciphertextB64) } catch (e: Exception) { return false }
+        for ((liveId, keyB64) in keys) {
+            val plain = try {
+                Crypto.decrypt(Crypto.rawKeyB64(keyB64), nonce, ct)
+            } catch (e: Exception) {
+                continue
+            }
+            val o = try { JSONObject(plain) } catch (e: Exception) { continue }
+            val type = o.optString("type")
+            if (!type.startsWith("live_") || o.optString("liveId") != liveId) continue
+            LiveBus.dispatch(o, env.from)
+            return true
+        }
+        return false
     }
 
     /** Pairwise-encrypted control send that is NOT stored as a chat message. */
@@ -439,7 +533,12 @@ object Sync {
     /** One sync pass: register (+ directory re-register if opted in), retry
      *  queued sends, fetch + decrypt inbox. Returns true if anything changed
      *  locally. Never throws. */
-    fun syncNow(context: Context): Boolean {
+    private val syncLock = Any()
+
+    fun syncNow(context: Context): Boolean =
+        synchronized(syncLock) { syncNowLocked(context) }
+
+    private fun syncNowLocked(context: Context): Boolean {
         val store = IdentityStore(context)
         if (!store.hasIdentity) return false
         val db = AppDb.get(context)
@@ -483,6 +582,13 @@ object Sync {
             for (env in relay.fetchInbox(myHash)) {
                 // 1) Unified group transport: try known group keys first.
                 if (tryGroupDecrypt(db, myHash, env)) {
+                    changed = true
+                    continue
+                }
+                // 1b) v0.4 Live payloads: try registered live keys. Live
+                // participants are often not contacts, so this runs before
+                // the pairwise contact check below.
+                if (tryLiveDecrypt(env)) {
                     changed = true
                     continue
                 }

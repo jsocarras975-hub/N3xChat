@@ -18,6 +18,11 @@ relay (this replaces the v0.1/v0.2 Termux relay).
 - **API:** identical to `server/server.js` (the self-host relay) - see
   `docs/PROTOCOL.md`. The Node server stays as the advanced self-host
   option; the two implementations must be kept in sync.
+- **v0.4 Kik Live:** stream records live under `live:{liveId}` keys in
+  the same Durable Object. Expiry is lazy: listings and lookups drop
+  (and delete) streams whose last heartbeat is >60 s old; no cron or
+  alarm is involved. The redeploy procedure below is unchanged from
+  v0.3 (same migration tag `v1`, no new bindings).
 
 ## Redeploying
 
@@ -39,6 +44,22 @@ with a migration-tag precondition error (412).
 
 The KV namespace `n3xchat-relay` created during the first hosted
 attempt is unused by the current Worker (kept, harmless).
+
+## Verification (2026-12-04, v0.4.0 release)
+
+Against the public URL above, after redeploying with the `/live/*`
+endpoints:
+
+- Relay smoke suite: **44/44 passed** - the 25 baseline checks below
+  plus 19 live checks (start validation, public vs group listing
+  filters, join idempotence, heartbeat/end host auth 403, the 8-viewer
+  cap with a 409 on the 9th join, leave, end, join-after-end 404).
+- Live signaling test: **18/18 passed** -
+  `node live/live-test.js` against the hosted relay (start -> list ->
+  join -> offer/answer/ICE both ways -> chat -> react -> leave -> end,
+  all payloads AES-256-GCM under the per-stream live key).
+- Node self-host parity: both suites also pass against a local
+  `server/server.js` (44/44 and 18/18).
 
 ## Verification (2026-12-04, v0.3.0 release)
 

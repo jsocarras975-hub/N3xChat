@@ -1,8 +1,12 @@
 package com.n3xchat.app
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -35,8 +39,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -51,12 +57,18 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import org.webrtc.IceCandidate
+import org.webrtc.RendererCommon
+import org.webrtc.SurfaceViewRenderer
+import org.webrtc.VideoTrack
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -85,7 +97,7 @@ val STICKERS = listOf(
 val AVATAR_EMOJIS = listOf("😀", "😎", "🤖", "👾", "🦊", "🐱", "🐶", "🦉", "🌟", "🔥")
 val AVATAR_COLORS = listOf("#22D3EE", "#2FA84F", "#F59E0B", "#EF4444", "#A855F7", "#EC4899", "#9A9AC0")
 
-private enum class Screen { Setup, Main, Chat, CreateGroup, BotFather }
+private enum class Screen { Setup, Main, Chat, CreateGroup, BotFather, LiveHost, LiveWatch }
 private enum class Tab { Chats, Discover, Code, Profile }
 
 class MainActivity : ComponentActivity() {
@@ -110,6 +122,8 @@ private fun N3xChatApp() {
     var tab by remember { mutableStateOf(Tab.Chats) }
     var chatConv by remember { mutableStateOf<String?>(null) }
     var createPublic by remember { mutableStateOf(false) }
+    var liveWatch by remember { mutableStateOf<LiveStream?>(null) }
+    var liveHostGroup by remember { mutableStateOf<GroupChat?>(null) }
     var tick by remember { mutableStateOf(0) }
 
     LaunchedEffect(store.hasIdentity) {
@@ -131,6 +145,8 @@ private fun N3xChatApp() {
             onOpenChat = { conv -> chatConv = conv; screen = Screen.Chat },
             onOpenBotFather = { screen = Screen.BotFather },
             onCreateGroup = { pub -> createPublic = pub; screen = Screen.CreateGroup },
+            onGoLive = { liveHostGroup = null; screen = Screen.LiveHost },
+            onWatchLive = { stream -> liveWatch = stream; screen = Screen.LiveWatch },
             onRefresh = {
                 scope.launch { withContext(Dispatchers.IO) { Sync.syncNow(context) }; tick++ }
             },
@@ -145,6 +161,8 @@ private fun N3xChatApp() {
                     tick = tick,
                     onBack = { screen = Screen.Main; tick++ },
                     onSent = { tick++ },
+                    onWatchLive = { stream -> liveWatch = stream; screen = Screen.LiveWatch },
+                    onGoLiveGroup = { group -> liveHostGroup = group; screen = Screen.LiveHost },
                 )
             }
         }
@@ -154,6 +172,21 @@ private fun N3xChatApp() {
             onCreated = { screen = Screen.Main; tab = Tab.Chats; tick++ },
         )
         Screen.BotFather -> BotFatherScreen(onBack = { screen = Screen.Main; tick++ })
+        Screen.LiveHost -> LiveHostScreen(
+            group = liveHostGroup,
+            onBack = { screen = Screen.Main; tick++ },
+        )
+        Screen.LiveWatch -> {
+            val stream = liveWatch
+            if (stream == null) {
+                screen = Screen.Main
+            } else {
+                LiveWatchScreen(
+                    stream = stream,
+                    onBack = { screen = Screen.Main; tick++ },
+                )
+            }
+        }
     }
 }
 
@@ -242,13 +275,15 @@ private fun MainScreen(
     onOpenChat: (String) -> Unit,
     onOpenBotFather: () -> Unit,
     onCreateGroup: (Boolean) -> Unit,
+    onGoLive: () -> Unit,
+    onWatchLive: (LiveStream) -> Unit,
     onRefresh: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.weight(1f)) {
             when (tab) {
                 Tab.Chats -> ChatsTab(tick, onOpenChat, onOpenBotFather, onCreateGroup, onRefresh)
-                Tab.Discover -> DiscoverTab(tick, onOpenChat, onCreateGroup)
+                Tab.Discover -> DiscoverTab(tick, onOpenChat, onCreateGroup, onGoLive, onWatchLive)
                 Tab.Code -> CodeTab()
                 Tab.Profile -> ProfileTab()
             }
@@ -406,7 +441,14 @@ private fun parseCommands(json: String): List<BotCommand> {
 }
 
 @Composable
-private fun ChatScreen(conv: String, tick: Int, onBack: () -> Unit, onSent: () -> Unit) {
+private fun ChatScreen(
+    conv: String,
+    tick: Int,
+    onBack: () -> Unit,
+    onSent: () -> Unit,
+    onWatchLive: (LiveStream) -> Unit,
+    onGoLiveGroup: (GroupChat) -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val db = AppDb.get(context)
@@ -458,6 +500,33 @@ private fun ChatScreen(conv: String, tick: Int, onBack: () -> Unit, onSent: () -
                 color = Muted, fontSize = 12.sp,
                 modifier = Modifier.fillMaxWidth().background(NavyLight).padding(horizontal = 16.dp, vertical = 4.dp),
             )
+        }
+        if (isGroup && group != null) {
+            // v0.4: group Live - a banner appears while a member is streaming
+            // to this group; any member can start a group stream.
+            val g = group
+            var groupLive by remember(conv) { mutableStateOf<List<LiveStream>>(emptyList()) }
+            LaunchedEffect(tick, conv) {
+                val found = withContext(Dispatchers.IO) {
+                    RelayClient(IdentityStore(context).relayUrl).liveList(groupId = g.groupId)
+                }
+                groupLive = found
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().background(NavyLight)
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                for (stream in groupLive) {
+                    TextButton(onClick = { onWatchLive(stream) }) {
+                        Text("🔴 ${stream.displayName} is live - Watch", color = Cyan, fontSize = 13.sp)
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = { onGoLiveGroup(g) }) {
+                    Text("Go Live", color = Cyan, fontSize = 13.sp)
+                }
+            }
         }
         LazyColumn(
             state = listState,
@@ -673,7 +742,13 @@ private fun CreateGroupScreen(isPublic: Boolean, onBack: () -> Unit, onCreated: 
 }
 
 @Composable
-private fun DiscoverTab(tick: Int, onOpenChat: (String) -> Unit, onCreateGroup: (Boolean) -> Unit) {
+private fun DiscoverTab(
+    tick: Int,
+    onOpenChat: (String) -> Unit,
+    onCreateGroup: (Boolean) -> Unit,
+    onGoLive: () -> Unit,
+    onWatchLive: (LiveStream) -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val db = AppDb.get(context)
@@ -682,20 +757,65 @@ private fun DiscoverTab(tick: Int, onOpenChat: (String) -> Unit, onCreateGroup: 
     var searchStatus by remember { mutableStateOf("") }
     var publicGroups by remember { mutableStateOf<List<PublicGroupListing>>(emptyList()) }
     var groupsLoaded by remember { mutableStateOf(false) }
+    var liveStreams by remember { mutableStateOf<List<LiveStream>>(emptyList()) }
     val joinedIds = remember(tick) { db.groups().map { it.groupId }.toSet() }
     val contactPubs = remember(tick) { db.contacts().map { it.publicKeyB64 }.toSet() }
 
     LaunchedEffect(tick) {
-        val list = withContext(Dispatchers.IO) {
-            RelayClient(IdentityStore(context).relayUrl).fetchPublicGroups()
-        }
+        val relay = RelayClient(IdentityStore(context).relayUrl)
+        val list = withContext(Dispatchers.IO) { relay.fetchPublicGroups() }
         publicGroups = list
         groupsLoaded = true
+        val live = withContext(Dispatchers.IO) { relay.liveList() }
+        liveStreams = live
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Header("Discover")
         Column(modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState())) {
+            // ---- v0.4 Kik Live ----
+            Text("🔴 Live now", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            Text(
+                "Small-circle live video (up to 8 viewers). Video is encrypted in transit by WebRTC, " +
+                    "but Live is not end-to-end encrypted like your chats.",
+                color = Muted, fontSize = 13.sp,
+            )
+            Spacer(Modifier.height(8.dp))
+            if (liveStreams.isEmpty()) {
+                Text("Nobody is live right now.", color = Muted, fontSize = 13.sp)
+            }
+            for (stream in liveStreams) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(stream.title, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        val who = if (stream.username.isNotEmpty()) {
+                            "${stream.displayName} (@${stream.username})"
+                        } else {
+                            stream.displayName
+                        }
+                        Text("$who · ${stream.viewerCount}/8 watching", color = Muted, fontSize = 13.sp)
+                    }
+                    if (stream.viewerCount >= 8) {
+                        Text("Full", color = Muted, fontSize = 14.sp)
+                    } else {
+                        Button(
+                            onClick = { onWatchLive(stream) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Cyan, contentColor = Navy),
+                        ) { Text("Watch") }
+                    }
+                }
+                Box(Modifier.fillMaxWidth().height(1.dp).background(NavyLight))
+            }
+            Spacer(Modifier.height(10.dp))
+            Button(
+                onClick = onGoLive,
+                colors = ButtonDefaults.buttonColors(containerColor = Cyan, contentColor = Navy),
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("🔴 Go Live") }
+            Spacer(Modifier.height(24.dp))
             Text("Find people by @username", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1414,6 +1534,588 @@ private fun BotFatherScreen(onBack: () -> Unit) {
                 colors = ButtonDefaults.buttonColors(containerColor = Cyan, contentColor = Navy),
             ) { Text("Send") }
         }
+    }
+}
+
+// ================= v0.4 Kik Live =================
+
+private data class LiveChatLine(val fromName: String, val text: String, val ts: Long)
+
+private fun livePayload(type: String, liveId: String, fromHash: String, fromName: String): JSONObject =
+    JSONObject()
+        .put("type", type)
+        .put("liveId", liveId)
+        .put("from", fromHash)
+        .put("fromName", fromName)
+        .put("ts", System.currentTimeMillis())
+
+private fun icePayloadJson(cand: IceCandidate): JSONObject =
+    JSONObject()
+        .put("sdpMid", cand.sdpMid ?: "")
+        .put("sdpMLineIndex", cand.sdpMLineIndex)
+        .put("candidate", cand.sdp)
+
+private fun iceFromJson(o: JSONObject): IceCandidate? {
+    val c = o.optJSONObject("candidate") ?: return null
+    return IceCandidate(c.optString("sdpMid"), c.optInt("sdpMLineIndex"), c.optString("candidate"))
+}
+
+/** Asks for CAMERA + RECORD_AUDIO with the Live screens' plain explanation
+ *  shown first; runs onGranted only if both are granted. */
+@Composable
+private fun rememberLivePermissionRequester(): ((() -> Unit) -> Unit) {
+    val context = LocalContext.current
+    var pending by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val launcher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val action = pending
+        pending = null
+        if (grants.values.all { it }) action?.invoke()
+    }
+    return { onGranted ->
+        val needed = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+        val allGranted = needed.all {
+            ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+        }
+        if (allGranted) {
+            onGranted()
+        } else {
+            pending = onGranted
+            launcher.launch(needed)
+        }
+    }
+}
+
+@Composable
+private fun LiveVideoView(
+    engine: LiveEngine,
+    track: VideoTrack?,
+    mirror: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val renderer = remember(engine) {
+        SurfaceViewRenderer(context).apply {
+            init(engine.eglBase.eglBaseContext, null)
+            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+            setEnableHardwareScaler(true)
+        }
+    }
+    DisposableEffect(renderer) {
+        onDispose { try { renderer.release() } catch (e: Exception) { /* released */ } }
+    }
+    DisposableEffect(track, renderer) {
+        if (track != null) {
+            try { track.addSink(renderer) } catch (e: Exception) { /* track gone */ }
+        }
+        onDispose {
+            if (track != null) {
+                try { track.removeSink(renderer) } catch (e: Exception) { /* track gone */ }
+            }
+        }
+    }
+    LaunchedEffect(mirror, renderer) { renderer.setMirror(mirror) }
+    AndroidView(factory = { renderer }, modifier = modifier.background(Color.Black))
+}
+
+@Composable
+private fun LiveChatPanel(
+    lines: List<LiveChatLine>,
+    reaction: String,
+    draft: String,
+    onDraft: (String) -> Unit,
+    onSend: () -> Unit,
+    onReact: () -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth().background(NavyLight).padding(8.dp)) {
+        Box(modifier = Modifier.fillMaxWidth().height(120.dp)) {
+            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                items(lines.takeLast(30)) { line ->
+                    Text(
+                        "${line.fromName}: ${line.text}",
+                        color = Color.White, fontSize = 13.sp,
+                    )
+                }
+            }
+            if (reaction.isNotEmpty()) {
+                Text(
+                    reaction, fontSize = 44.sp,
+                    modifier = Modifier.align(Alignment.TopEnd).padding(4.dp),
+                )
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onReact) { Text("❤️", fontSize = 18.sp) }
+            OutlinedTextField(
+                value = draft,
+                onValueChange = onDraft,
+                placeholder = { Text("Stream chat") },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = onSend,
+                colors = ButtonDefaults.buttonColors(containerColor = Cyan, contentColor = Navy),
+            ) { Text("Send") }
+        }
+    }
+}
+
+@Composable
+private fun LiveHostScreen(group: GroupChat?, onBack: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val store = remember { IdentityStore(context) }
+    val requestPerms = rememberLivePermissionRequester()
+    var title by remember { mutableStateOf(group?.let { "Live in ${it.name}" } ?: "") }
+    var stream by remember { mutableStateOf<LiveStream?>(null) }
+    var engine by remember { mutableStateOf<LiveEngine?>(null) }
+    var viewerCount by remember { mutableStateOf(0) }
+    var status by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var draft by remember { mutableStateOf("") }
+    var reaction by remember { mutableStateOf("") }
+    val chatLines = remember { mutableStateListOf<LiveChatLine>() }
+    val participants = remember { mutableStateListOf<String>() }
+    val offered = remember { mutableSetOf<String>() }
+    // Mirrors for DisposableEffect cleanup (state vars are not readable there).
+    val liveRef = remember { object { var stream: LiveStream? = null; var engine: LiveEngine? = null } }
+
+    fun sendPayload(toHash: String, keyB64: String, payload: JSONObject) {
+        scope.launch {
+            withContext(Dispatchers.IO) { Sync.sendLivePayload(context, toHash, keyB64, payload) }
+        }
+    }
+
+    fun handleEvent(event: LiveBus.Event, eng: LiveEngine) {
+        val o = event.payload
+        val addressedTo = o.optString("to")
+        if (addressedTo.isNotEmpty() && addressedTo != store.myKeyHash()) return
+        when (o.optString("type")) {
+            "live_answer" -> eng.handleAnswer(event.fromHash, o.optString("sdp"))
+            "live_ice" -> iceFromJson(o)?.let { eng.handleIce(event.fromHash, it) }
+            "live_chat" -> chatLines += LiveChatLine(
+                o.optString("fromName", "Viewer"), o.optString("text"),
+                o.optLong("ts", System.currentTimeMillis()),
+            )
+            "live_react" -> reaction = o.optString("emoji", "❤️")
+        }
+    }
+
+    fun startLive() {
+        if (busy) return
+        busy = true
+        status = "Starting..."
+        scope.launch {
+            val liveId = Crypto.newGroupId()
+            val keyB64 = Crypto.newGroupKeyB64()
+            val created = withContext(Dispatchers.IO) {
+                RelayClient(store.relayUrl).liveStart(
+                    liveId, store.myKeyHash(), store.username, store.displayName,
+                    title.trim().ifEmpty { "Live" },
+                    if (group != null) "group" else "public",
+                    group?.groupId ?: "", keyB64,
+                )
+            }
+            if (created == null) {
+                busy = false
+                status = "Could not reach the server to start the stream."
+                return@launch
+            }
+            LiveBus.registerKey(created.liveId, created.liveKeyB64)
+            val eng = LiveEngine(
+                context,
+                onLocalDescription = { peer, type, sdp ->
+                    val p = livePayload(
+                        if (type == "offer") "live_offer" else "live_answer",
+                        created.liveId, store.myKeyHash(), store.displayName,
+                    ).put("to", peer).put("sdp", sdp)
+                    sendPayload(peer, created.liveKeyB64, p)
+                },
+                onLocalIce = { peer, cand ->
+                    val p = livePayload("live_ice", created.liveId, store.myKeyHash(), store.displayName)
+                        .put("to", peer).put("candidate", icePayloadJson(cand))
+                    sendPayload(peer, created.liveKeyB64, p)
+                },
+                onRemoteVideo = { _, _ -> },
+                onIceState = { _, _ -> },
+            )
+            val camOk = eng.startCapture(true)
+            liveRef.stream = created
+            liveRef.engine = eng
+            engine = eng
+            stream = created
+            busy = false
+            status = if (camOk) "" else "No camera found on this device."
+        }
+    }
+
+    LaunchedEffect(stream) {
+        val s = stream ?: return@LaunchedEffect
+        val eng = engine ?: return@LaunchedEffect
+        var cycles = 0
+        while (true) {
+            withContext(Dispatchers.IO) { Sync.syncNow(context) }
+            for (event in LiveBus.drain()) {
+                if (event.payload.optString("liveId") == s.liveId) handleEvent(event, eng)
+            }
+            cycles++
+            if (cycles % 3 == 0) {
+                val current = withContext(Dispatchers.IO) {
+                    RelayClient(store.relayUrl).liveList(liveId = s.liveId)
+                }.firstOrNull()
+                if (current != null) {
+                    viewerCount = current.viewerCount
+                    val hashes = current.viewers.map { it.keyHash }
+                    participants.clear()
+                    participants.addAll(hashes)
+                    for (h in hashes) {
+                        if (h !in offered) {
+                            offered += h
+                            eng.makeOffer(h)
+                        }
+                    }
+                    for (h in offered.toList()) {
+                        if (h !in hashes) {
+                            offered -= h
+                            eng.closePeer(h)
+                        }
+                    }
+                }
+            }
+            if (cycles % 15 == 0) {
+                withContext(Dispatchers.IO) {
+                    RelayClient(store.relayUrl).liveHeartbeat(s.liveId, store.myKeyHash())
+                }
+            }
+            delay(1000)
+        }
+    }
+
+    fun endLive() {
+        val s = liveRef.stream
+        scope.launch {
+            if (s != null) {
+                withContext(Dispatchers.IO) {
+                    RelayClient(store.relayUrl).liveEnd(s.liveId, store.myKeyHash())
+                }
+                LiveBus.unregisterKey(s.liveId)
+            }
+            liveRef.engine?.dispose()
+            liveRef.stream = null
+            liveRef.engine = null
+            onBack()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            val s = liveRef.stream
+            if (s != null) {
+                LiveBus.unregisterKey(s.liveId)
+                Thread {
+                    RelayClient(IdentityStore(context).relayUrl)
+                        .liveEnd(s.liveId, IdentityStore(context).myKeyHash())
+                }.start()
+            }
+            liveRef.engine?.dispose()
+        }
+    }
+
+    LaunchedEffect(reaction) {
+        if (reaction.isNotEmpty()) {
+            delay(3000)
+            reaction = ""
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Header(
+            if (stream != null) "🔴 LIVE - ${stream?.title ?: ""}" else "Go Live",
+            onBack = { if (stream != null) endLive() else onBack() },
+        )
+        val s = stream
+        val eng = engine
+        if (s == null || eng == null) {
+            Column(modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState())) {
+                Text(
+                    if (group != null) "You are starting a stream for the group \"${group.name}\". " +
+                        "Only its members will see it in the group chat."
+                    else "Your stream will be listed publicly in Discover - anyone can watch.",
+                    color = Color.White, fontSize = 15.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "N3xChat will ask for camera and microphone access - the camera is how viewers " +
+                        "see you and the mic is how they hear you. Up to 8 viewers can watch; each one " +
+                        "streams straight from your phone, so it uses your upload bandwidth. Live video " +
+                        "is encrypted in transit by WebRTC, but it is NOT end-to-end encrypted like your chats.",
+                    color = Muted, fontSize = 13.sp,
+                )
+                Spacer(Modifier.height(16.dp))
+                OutlinedTextField(
+                    value = title, onValueChange = { title = it },
+                    label = { Text("Stream title") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(16.dp))
+                Button(
+                    onClick = { requestPerms { startLive() } },
+                    enabled = !busy,
+                    colors = ButtonDefaults.buttonColors(containerColor = Cyan, contentColor = Navy),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(if (busy) "Starting..." else "🔴 Start stream") }
+                if (status.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(status, color = Cyan, fontSize = 14.sp)
+                }
+            }
+        } else {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                LiveVideoView(eng, eng.localVideoTrack, mirror = true, modifier = Modifier.fillMaxSize())
+                Column(modifier = Modifier.align(Alignment.TopStart).padding(12.dp)) {
+                    Text(s.title, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Text("👁 $viewerCount/8 watching", color = Cyan, fontSize = 13.sp)
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().background(NavyLight).padding(8.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                OutlinedButton(onClick = { eng.switchCamera() }) { Text("Switch camera", color = Cyan) }
+                Button(
+                    onClick = { endLive() },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444), contentColor = Color.White),
+                ) { Text("End stream") }
+            }
+            LiveChatPanel(
+                lines = chatLines,
+                reaction = reaction,
+                draft = draft,
+                onDraft = { draft = it },
+                onSend = {
+                    val text = draft.trim()
+                    if (text.isNotEmpty()) {
+                        draft = ""
+                        chatLines += LiveChatLine(store.displayName, text, System.currentTimeMillis())
+                        val p = livePayload("live_chat", s.liveId, store.myKeyHash(), store.displayName)
+                            .put("text", text)
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                Sync.sendLiveBroadcast(context, participants.toList(), s.liveKeyB64, p)
+                            }
+                        }
+                    }
+                },
+                onReact = {
+                    reaction = "❤️"
+                    val p = livePayload("live_react", s.liveId, store.myKeyHash(), store.displayName)
+                        .put("emoji", "❤️")
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            Sync.sendLiveBroadcast(context, participants.toList(), s.liveKeyB64, p)
+                        }
+                    }
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun LiveWatchScreen(stream: LiveStream, onBack: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val store = remember { IdentityStore(context) }
+    var engine by remember { mutableStateOf<LiveEngine?>(null) }
+    var remoteTrack by remember { mutableStateOf<VideoTrack?>(null) }
+    var viewerCount by remember { mutableStateOf(stream.viewerCount) }
+    var status by remember { mutableStateOf("Joining...") }
+    var ended by remember { mutableStateOf(false) }
+    var draft by remember { mutableStateOf("") }
+    var reaction by remember { mutableStateOf("") }
+    val chatLines = remember { mutableStateListOf<LiveChatLine>() }
+    val participants = remember { mutableStateListOf<String>() }
+    val liveRef = remember { object { var joined: LiveStream? = null; var engine: LiveEngine? = null } }
+
+    fun sendPayload(toHash: String, payload: JSONObject) {
+        scope.launch {
+            withContext(Dispatchers.IO) { Sync.sendLivePayload(context, toHash, stream.liveKeyB64, payload) }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val joined = withContext(Dispatchers.IO) {
+            RelayClient(store.relayUrl).liveJoin(stream.liveId, store.myKeyHash(), store.displayName)
+        }
+        if (joined == null) {
+            status = "Could not join - the stream is full (8 viewers max) or already over."
+            ended = true
+            return@LaunchedEffect
+        }
+        liveRef.joined = joined
+        viewerCount = joined.viewerCount
+        LiveBus.registerKey(joined.liveId, joined.liveKeyB64)
+        val eng = LiveEngine(
+            context,
+            onLocalDescription = { peer, type, sdp ->
+                val p = livePayload(
+                    if (type == "offer") "live_offer" else "live_answer",
+                    joined.liveId, store.myKeyHash(), store.displayName,
+                ).put("to", peer).put("sdp", sdp)
+                sendPayload(peer, p)
+            },
+            onLocalIce = { peer, cand ->
+                val p = livePayload("live_ice", joined.liveId, store.myKeyHash(), store.displayName)
+                    .put("to", peer).put("candidate", icePayloadJson(cand))
+                sendPayload(peer, p)
+            },
+            onRemoteVideo = { _, track -> remoteTrack = track },
+            onIceState = { _, state ->
+                if (state == org.webrtc.PeerConnection.IceConnectionState.CONNECTED) {
+                    status = ""
+                }
+            },
+        )
+        liveRef.engine = eng
+        engine = eng
+        status = "Connecting video..."
+        var cycles = 0
+        while (true) {
+            withContext(Dispatchers.IO) { Sync.syncNow(context) }
+            for (event in LiveBus.drain()) {
+                if (event.payload.optString("liveId") != joined.liveId) continue
+                val o = event.payload
+                val addressedTo = o.optString("to")
+                if (addressedTo.isNotEmpty() && addressedTo != store.myKeyHash()) continue
+                when (o.optString("type")) {
+                    "live_offer" -> if (event.fromHash == joined.hostKeyHash) {
+                        eng.handleOffer(joined.hostKeyHash, o.optString("sdp"))
+                    }
+                    "live_ice" -> iceFromJson(o)?.let { eng.handleIce(event.fromHash, it) }
+                    "live_chat" -> chatLines += LiveChatLine(
+                        o.optString("fromName", "Someone"), o.optString("text"),
+                        o.optLong("ts", System.currentTimeMillis()),
+                    )
+                    "live_react" -> reaction = o.optString("emoji", "❤️")
+                }
+            }
+            cycles++
+            if (cycles % 3 == 0) {
+                val current = withContext(Dispatchers.IO) {
+                    RelayClient(store.relayUrl).liveList(liveId = joined.liveId)
+                }.firstOrNull()
+                if (current == null) {
+                    if (cycles > 6) {
+                        ended = true
+                        status = "The stream has ended."
+                        break
+                    }
+                } else {
+                    viewerCount = current.viewerCount
+                    participants.clear()
+                    participants.addAll(
+                        listOf(current.hostKeyHash) + current.viewers.map { it.keyHash }
+                    )
+                }
+            }
+            delay(1000)
+        }
+    }
+
+    fun leave() {
+        val j = liveRef.joined
+        scope.launch {
+            if (j != null) {
+                withContext(Dispatchers.IO) {
+                    RelayClient(store.relayUrl).liveLeave(j.liveId, store.myKeyHash())
+                }
+                LiveBus.unregisterKey(j.liveId)
+            }
+            liveRef.engine?.dispose()
+            liveRef.joined = null
+            liveRef.engine = null
+            onBack()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            val j = liveRef.joined
+            if (j != null) {
+                LiveBus.unregisterKey(j.liveId)
+                Thread {
+                    RelayClient(IdentityStore(context).relayUrl)
+                        .liveLeave(j.liveId, IdentityStore(context).myKeyHash())
+                }.start()
+            }
+            liveRef.engine?.dispose()
+        }
+    }
+
+    LaunchedEffect(reaction) {
+        if (reaction.isNotEmpty()) {
+            delay(3000)
+            reaction = ""
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Header("${stream.displayName} - Live", onBack = { leave() })
+        Box(modifier = Modifier.weight(1f).fillMaxWidth().background(Color.Black)) {
+            val eng = engine
+            if (eng != null && remoteTrack != null) {
+                LiveVideoView(eng, remoteTrack, mirror = false, modifier = Modifier.fillMaxSize())
+            }
+            Column(modifier = Modifier.align(Alignment.TopStart).padding(12.dp)) {
+                Text(stream.title, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("👁 $viewerCount/8 watching", color = Cyan, fontSize = 13.sp)
+                if (status.isNotEmpty()) {
+                    Text(status, color = Muted, fontSize = 13.sp)
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().background(NavyLight).padding(8.dp),
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            Button(
+                onClick = { leave() },
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444), contentColor = Color.White),
+            ) { Text(if (ended) "Back" else "Leave") }
+        }
+        LiveChatPanel(
+            lines = chatLines,
+            reaction = reaction,
+            draft = draft,
+            onDraft = { draft = it },
+            onSend = {
+                val text = draft.trim()
+                if (text.isNotEmpty()) {
+                    draft = ""
+                    chatLines += LiveChatLine(store.displayName, text, System.currentTimeMillis())
+                    val p = livePayload("live_chat", stream.liveId, store.myKeyHash(), store.displayName)
+                        .put("text", text)
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            Sync.sendLiveBroadcast(context, participants.toList(), stream.liveKeyB64, p)
+                        }
+                    }
+                }
+            },
+            onReact = {
+                reaction = "❤️"
+                val p = livePayload("live_react", stream.liveId, store.myKeyHash(), store.displayName)
+                    .put("emoji", "❤️")
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        Sync.sendLiveBroadcast(context, participants.toList(), stream.liveKeyB64, p)
+                    }
+                }
+            },
+        )
     }
 }
 

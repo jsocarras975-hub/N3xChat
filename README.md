@@ -42,6 +42,46 @@ encryption and no phone numbers or email.
   nonces keep each encryption unique). Good enough for a private circle
   of friends; not a replacement for Signal for high-risk use.
 
+## v0.4.0 - Kik Live
+
+- **Live video streaming, Kik-style:** tap **Go Live** in Discover (or
+  inside a group chat for a members-only group stream), set a title,
+  and you are broadcasting your camera + mic. Active public streams are
+  listed in Discover with host, title and viewer count; group streams
+  appear as a banner in their group chat.
+- **Small-circle mesh, capped at 8 viewers:** each viewer connects
+  directly to the host phone over WebRTC (peer-to-peer mesh - there is
+  no broadcast server). The host's upload bandwidth pays for every
+  viewer, which is why the cap is 8 and why this is a friends-scale
+  Live, not a Twitch-scale one.
+- **Stream chat + ❤️ reactions** among host and viewers while live.
+  Chat lines are ephemeral: they are never written to conversation
+  history.
+- **Honest encryption note:** WebRTC media is encrypted in transit
+  (DTLS/SRTP, built into WebRTC), and signaling/chat payloads are
+  AES-256-GCM envelopes keyed with a per-stream key the backend hands
+  to anyone who can see the listing - so Live is **not** end-to-end
+  encrypted like 1:1 chats, and the app says so on the Go Live screen.
+- **Signaling rides the existing relay:** SDP offers/answers and ICE
+  candidates are typed payloads (`live_offer`, `live_answer`,
+  `live_ice`, `live_chat`, `live_react`) in the normal envelope system;
+  the Live screens poll the inbox about once a second so calls connect
+  in seconds. Live directory endpoints: `POST /live/start`,
+  `/live/heartbeat` (~20 s; streams silent for >60 s expire),
+  `/live/end`, `/live/join`, `/live/leave`, `GET /live/list`.
+  Protocol proof: `node live/live-test.js` (18 signaling/directory
+  checks against the hosted relay, all passing at release time).
+- **NAT note:** STUN only (`stun:stun.l.google.com:19302`), no TURN
+  server - some strict NATs and carrier networks may fail to connect,
+  as with any STUN-only WebRTC.
+- **Library note:** Google's old `org.webrtc:google-webrtc` artifact is
+  no longer on Maven Central, so the app uses GetStream's maintained
+  libwebrtc fork (`io.getstream:stream-webrtc-android`, same
+  `org.webrtc` API) from Maven Central.
+- The self-host Node relay (`server/server.js`) implements the same
+  `/live/*` endpoints (in-memory; parity verified with the same test
+  suites).
+
 ## v0.3.0 - hosted by default (no relay to run)
 
 - **Zero setup, Kik-style:** the app and the bot SDK ship with the
@@ -88,9 +128,9 @@ Everything from v0.2.0 (below) still applies.
   Profile (username/bio/avatar/relay URL).
 - In-app polling every ~12 s while the app is open (no FCM push).
 
-Not in v0.2: **Kik Live / video streaming (planned v0.4)**, photos/media,
-voice, push notifications, camera QR scanning (paste is the supported
-path), bot webhooks (polling only).
+Not in v0.2: Kik Live / video streaming (shipped in v0.4, above),
+photos/media, voice, push notifications, camera QR scanning (paste is
+the supported path), bot webhooks (polling only).
 
 ## Run your own relay (advanced / self-hosting)
 

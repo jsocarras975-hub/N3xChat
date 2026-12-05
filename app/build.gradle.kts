@@ -12,8 +12,8 @@ android {
         applicationId = "com.n3xchat.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "0.4.0"
     }
 
     buildTypes {
@@ -49,4 +49,9 @@ dependencies {
     implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
     // QR code generation for invite codes.
     implementation("com.google.zxing:core:3.5.3")
+    // v0.4 Kik Live: WebRTC. Google's old org.webrtc:google-webrtc artifact
+    // is no longer published to Maven Central (JCenter-era), so this uses
+    // GetStream's maintained fork of libwebrtc - the same org.webrtc API
+    // package, current Chromium base, published on Maven Central.
+    implementation("io.getstream:stream-webrtc-android:1.3.10")
 }

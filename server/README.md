@@ -41,6 +41,11 @@ server with a tunnel. Two things matter:
 | `POST /groups/public` | (v0.2) Creates/updates a public group listing (group key published on purpose). |
 | `POST /groups/public/join` | Adds a member to a public group listing. |
 | `GET /groups/public` | All public group listings, with member key hashes. |
+| `POST /live/start` | (v0.4) Registers a Kik Live stream `{hostKeyHash, title, visibility, groupId?, liveKeyB64}`; returns `{liveId, stream}`. |
+| `POST /live/heartbeat` | Host-only; refreshes stream expiry (>60 s silent = expired). |
+| `POST /live/end` | Host-only; removes the stream. |
+| `POST /live/join` / `POST /live/leave` | Viewer tracking; hard cap 8 viewers (9th join = 409). |
+| `GET /live/list` | Active public streams; `?groupId=` for a group's streams, `?liveId=` for one stream. |
 
 The v0.1 routes are unchanged and backward compatible with the v0.1 app.
 

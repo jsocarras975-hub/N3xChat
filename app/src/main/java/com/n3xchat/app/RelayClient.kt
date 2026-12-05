@@ -39,6 +39,25 @@ data class PublicGroupListing(
     val members: List<GroupMember>,
 )
 
+data class LiveViewer(val keyHash: String, val displayName: String)
+
+/** A v0.4 Kik Live stream listing, as served by GET /live/list. liveKeyB64
+ *  keys the live payload envelopes; it is visible to anyone who can see the
+ *  listing, so Live payloads are NOT end-to-end encrypted (see PROTOCOL.md). */
+data class LiveStream(
+    val liveId: String,
+    val hostKeyHash: String,
+    val username: String,
+    val displayName: String,
+    val title: String,
+    val visibility: String,
+    val groupId: String,
+    val liveKeyB64: String,
+    val startedAt: Long,
+    val viewerCount: Int,
+    val viewers: List<LiveViewer>,
+)
+
 /**
  * Talks to the N3xChat relay: a store-and-forward box. The v0.1 routes only
  * ever see public-key hashes and ciphertext. The v0.2 directory and public
@@ -227,6 +246,103 @@ class RelayClient(private val baseUrl: String) {
         val out = mutableListOf<PublicGroupListing>()
         for (i in 0 until arr.length()) listingFrom(arr.getJSONObject(i))?.let { out += it }
         return out
+    }
+
+    // ---- v0.4 Kik Live ----
+
+    fun liveStart(
+        liveId: String,
+        hostKeyHash: String,
+        username: String,
+        displayName: String,
+        title: String,
+        visibility: String,
+        groupId: String,
+        liveKeyB64: String,
+    ): LiveStream? {
+        val o = postJson(
+            "/live/start",
+            JSONObject()
+                .put("liveId", liveId)
+                .put("hostKeyHash", hostKeyHash)
+                .put("username", username)
+                .put("displayName", displayName)
+                .put("title", title)
+                .put("visibility", visibility)
+                .put("groupId", groupId)
+                .put("liveKeyB64", liveKeyB64),
+        ) ?: return null
+        val s = o.optJSONObject("stream") ?: return null
+        return liveFrom(s)
+    }
+
+    /** Returns the viewer count, or -1 on failure (incl. stream gone). */
+    fun liveHeartbeat(liveId: String, hostKeyHash: String): Int {
+        val o = postJson(
+            "/live/heartbeat",
+            JSONObject().put("liveId", liveId).put("hostKeyHash", hostKeyHash),
+        ) ?: return -1
+        return o.optInt("viewerCount", -1)
+    }
+
+    fun liveEnd(liveId: String, hostKeyHash: String): Boolean =
+        post("/live/end", JSONObject().put("liveId", liveId).put("hostKeyHash", hostKeyHash))
+
+    /** Joins a stream; null on failure, including 409 "stream full" (cap 8). */
+    fun liveJoin(liveId: String, viewerKeyHash: String, displayName: String): LiveStream? {
+        val o = postJson(
+            "/live/join",
+            JSONObject().put("liveId", liveId).put("viewerKeyHash", viewerKeyHash)
+                .put("displayName", displayName),
+        ) ?: return null
+        val s = o.optJSONObject("stream") ?: return null
+        return liveFrom(s)
+    }
+
+    fun liveLeave(liveId: String, viewerKeyHash: String): Boolean =
+        post("/live/leave", JSONObject().put("liveId", liveId).put("viewerKeyHash", viewerKeyHash))
+
+    /** Public streams by default; pass groupId for that group's streams, or
+     *  liveId to fetch one stream (host/viewer count polling). */
+    fun liveList(groupId: String? = null, liveId: String? = null): List<LiveStream> {
+        val path = when {
+            liveId != null -> "/live/list?liveId=${enc(liveId)}"
+            groupId != null -> "/live/list?groupId=${enc(groupId)}"
+            else -> "/live/list"
+        }
+        val o = getJson(path) ?: return emptyList()
+        val arr = o.optJSONArray("streams") ?: return emptyList()
+        val out = mutableListOf<LiveStream>()
+        for (i in 0 until arr.length()) liveFrom(arr.getJSONObject(i))?.let { out += it }
+        return out
+    }
+
+    private fun liveFrom(o: JSONObject): LiveStream? {
+        val liveId = o.optString("liveId", "")
+        val key = o.optString("liveKeyB64", "")
+        if (liveId.isEmpty() || key.isEmpty()) return null
+        val viewers = mutableListOf<LiveViewer>()
+        val arr = o.optJSONArray("viewers")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val v = arr.getJSONObject(i)
+                val hash = v.optString("keyHash", "")
+                if (hash.isNotEmpty()) viewers += LiveViewer(hash, v.optString("displayName", "Viewer"))
+            }
+        }
+        return LiveStream(
+            liveId = liveId,
+            hostKeyHash = o.optString("hostKeyHash", ""),
+            username = o.optString("username", ""),
+            displayName = o.optString("displayName", ""),
+            title = o.optString("title", "Live"),
+            visibility = o.optString("visibility", "public"),
+            groupId = o.optString("groupId", ""),
+            liveKeyB64 = key,
+            startedAt = o.optLong("startedAt", 0),
+            viewerCount = o.optInt("viewerCount", viewers.size),
+            viewers = viewers,
+        )
     }
 
     private fun listingFrom(o: JSONObject): PublicGroupListing? {
