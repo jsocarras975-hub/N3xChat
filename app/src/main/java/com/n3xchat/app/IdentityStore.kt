@@ -19,7 +19,15 @@ class IdentityStore(context: Context) {
     private val prefs = context.getSharedPreferences("n3xchat_identity", Context.MODE_PRIVATE)
 
     companion object {
-        const val DEFAULT_RELAY_URL = "https://your-relay-server.example:8787"
+        // v0.3: the hosted N3xChat server (Cloudflare Worker, always on).
+        // A fresh install works with zero setup, Kik-style - nobody has
+        // to run their own relay. Self-hosting stays possible by setting
+        // a custom URL in Profile (advanced).
+        const val DEFAULT_RELAY_URL = "https://n3xchat-relay.n3xuskonc3ptz.workers.dev"
+        // The v0.1/v0.2 placeholder. Installs that still hold it (never
+        // configured, or saved from the Profile screen untouched) are
+        // migrated to the hosted default in the relayUrl getter below.
+        private const val LEGACY_PLACEHOLDER_RELAY_URL = "https://your-relay-server.example:8787"
         private const val KEY_ALIAS = "n3xchat_identity_key"
         private const val K_NAME = "display_name"
         private const val K_PUB = "public_key"
@@ -55,7 +63,17 @@ class IdentityStore(context: Context) {
         set(value) = prefs.edit().putString(K_NAME, value).apply()
 
     var relayUrl: String
-        get() = prefs.getString(K_RELAY, DEFAULT_RELAY_URL) ?: DEFAULT_RELAY_URL
+        get() {
+            // A custom URL the user actually set always wins. Anything
+            // else (unset, empty, or the old placeholder) resolves to
+            // the hosted default.
+            val saved = prefs.getString(K_RELAY, null)
+            return if (saved.isNullOrBlank() || saved == LEGACY_PLACEHOLDER_RELAY_URL) {
+                DEFAULT_RELAY_URL
+            } else {
+                saved
+            }
+        }
         set(value) = prefs.edit().putString(K_RELAY, value.trim().trimEnd('/')).apply()
 
     val publicKey: ByteArray?

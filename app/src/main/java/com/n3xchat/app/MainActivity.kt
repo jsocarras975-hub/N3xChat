@@ -954,10 +954,11 @@ private fun ProfileTab() {
                 }
             }
             Spacer(Modifier.height(16.dp))
-            Text("Relay server URL", color = Muted, fontSize = 13.sp)
+            Text("Relay server URL (advanced)", color = Muted, fontSize = 13.sp)
             OutlinedTextField(value = relay, onValueChange = { relay = it }, singleLine = true, modifier = Modifier.fillMaxWidth())
             Text(
-                "Messages only deliver once a real relay is running and its URL is set here.",
+                "This is the built-in N3xChat server - it works out of the box, no setup needed. " +
+                    "Only change it if you run your own relay (self-hosting, advanced).",
                 color = Muted, fontSize = 12.sp,
             )
             Spacer(Modifier.height(16.dp))

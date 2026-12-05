@@ -1,4 +1,4 @@
-# N3xChat protocol (v0.2)
+# N3xChat protocol (v0.3)
 
 **This protocol is open.** Anyone may build bots, alternative clients, or
 relay-compatible servers against this spec without permission, accounts,
@@ -33,7 +33,10 @@ implementation) are enough to interoperate.
 
 ## Relay HTTP API
 
-Base URL is wherever a relay runs (the app and bots are configured with
+Base URL is wherever a relay runs. Since v0.3 the default is the
+hosted server, `https://n3xchat-relay.n3xuskonc3ptz.workers.dev`,
+built into the app and the bot SDK (self-hosting is an advanced
+override). The app and bots are configured with
 it). All bodies are JSON. Storage is in-memory; a restart drops
 undelivered envelopes, directory entries, and public group listings
 (clients re-register on start).

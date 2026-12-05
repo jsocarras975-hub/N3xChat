@@ -8,8 +8,9 @@
  *   3. Run:  N3XBOT_TOKEN=n3xbot1_... node bots/example-bot.js
  *
  * Self-serve run (no BotFather needed):
- *   N3XCHAT_RELAY=http://localhost:8787 node bots/example-bot.js
- *   (generates ./echobot-key.json on first run and registers @echobot)
+ *   node bots/example-bot.js
+ *   (generates ./echobot-key.json on first run and registers @echobot
+ *    on the hosted N3xChat server; set N3XCHAT_RELAY to self-host)
  */
 const { Bot } = require('./bot-api');
 
@@ -24,7 +25,7 @@ const bot = process.env.N3XBOT_TOKEN
       ],
     })
   : new Bot({
-      relayUrl: process.env.N3XCHAT_RELAY || 'http://localhost:8787',
+      relayUrl: process.env.N3XCHAT_RELAY || undefined, // undefined = hosted default in bot-api.js
       username: 'echobot',
       displayName: 'Echo Bot',
       keyFile: './echobot-key.json',

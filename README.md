@@ -5,7 +5,11 @@ public groups, stickers and an open bot platform - with end-to-end
 encryption and no phone numbers or email.
 
 - **Android app** (Kotlin + Jetpack Compose) in `app/`
-- **Relay server** (dependency-free Node.js) in `server/`
+- **Hosted server** (Cloudflare Worker + Durable Object) in `hosted/` -
+  the built-in backend every install uses by default:
+  `https://n3xchat-relay.n3xuskonc3ptz.workers.dev`
+- **Relay server** (dependency-free Node.js) in `server/` - the
+  self-host option (advanced); same API as the hosted server.
 - **Bot SDK** (dependency-free Node.js) in `bots/` - see `bots/BOT_API.md`
 - **Wire protocol** in `docs/PROTOCOL.md` - open; anyone may build
   clients or bots against it without permission.
@@ -38,6 +42,25 @@ encryption and no phone numbers or email.
   nonces keep each encryption unique). Good enough for a private circle
   of friends; not a replacement for Signal for high-risk use.
 
+## v0.3.0 - hosted by default (no relay to run)
+
+- **Zero setup, Kik-style:** the app and the bot SDK ship with the
+  hosted N3xChat server built in. Install, pick a display name (and an
+  optional @username), and message - nobody needs Termux, a relay URL,
+  or a server of their own. The old Termux relay is **not** needed any
+  more.
+- **Persistent backend:** the hosted server stores the directory,
+  public group listings and pending envelopes in a Durable Object's
+  persistent storage - they survive restarts and redeploys (verified
+  live: entries read back after a redeploy). The v0.1/v0.2 in-memory
+  Node relay lost them on every restart.
+- **Self-hosting is now the advanced option:** set a custom relay URL
+  in Profile (or `N3XCHAT_RELAY` / a token for bots) to use your own
+  `server/server.js` instead. Installs that already had a custom URL
+  keep using it.
+
+Everything from v0.2.0 (below) still applies.
+
 ## v0.2.0 scope
 
 - 1:1 text chats + **stickers** (24-emoji picker, rendered large)
@@ -65,22 +88,30 @@ encryption and no phone numbers or email.
   Profile (username/bio/avatar/relay URL).
 - In-app polling every ~12 s while the app is open (no FCM push).
 
-Not in v0.2: **Kik Live / video streaming (planned v0.3)**, photos/media,
+Not in v0.2: **Kik Live / video streaming (planned v0.4)**, photos/media,
 voice, push notifications, camera QR scanning (paste is the supported
 path), bot webhooks (polling only).
 
-## Run the relay
+## Run your own relay (advanced / self-hosting)
+
+You do **not** need this to use N3xChat - the hosted server above is
+the default for the app and the bot SDK. Self-host only if you want to
+run the backend yourself:
 
 ```sh
 cd server
 node server.js        # PORT env var, default 8787
 ```
 
-Then set the relay URL in the app under Profile. The relay is
-backward compatible with the v0.1 app endpoints. See `server/README.md`
-for deploy notes. Note the relay is in-memory: a restart drops
-undelivered envelopes, directory entries and public group listings
-(apps and bots re-register automatically on start / next sync).
+Then set the relay URL in the app under Profile (advanced). The relay
+is backward compatible with the v0.1 app endpoints. See
+`server/README.md` for deploy notes. Note the self-host relay is
+in-memory: a restart drops undelivered envelopes, directory entries
+and public group listings (apps and bots re-register automatically on
+start / next sync). The hosted server does not have this limitation.
+
+Hosted deployment notes (Cloudflare Worker + Durable Object) live in
+`hosted/README.md`.
 
 ## Build the app
 

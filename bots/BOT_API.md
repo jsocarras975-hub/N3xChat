@@ -5,6 +5,12 @@ approval, no allowlist, no gatekeeping.** If you can run Node.js, you can
 run a bot. The protocol is open too - see `docs/PROTOCOL.md`; anyone may
 build alternative bots or clients against the relay without permission.
 
+**Hosting (v0.3):** bots talk to the hosted N3xChat server by default -
+no Termux, no relay of your own. Omit `relayUrl` (or let the token
+carry it) and the SDK uses
+`https://n3xchat-relay.n3xuskonc3ptz.workers.dev`. Self-hosting is an
+advanced override: pass `relayUrl` or set `N3XCHAT_RELAY`.
+
 A bot is a normal N3xChat identity - an X25519 keypair - flagged `isBot`
 in the directory. The bot program holds its private key, exactly like a
 phone, so **1:1 bot chats are end-to-end encrypted** with the same
@@ -20,8 +26,9 @@ on the relay.
 3. BotFather asks for a **display name** (anything, e.g. "Echo Bot").
 4. Then a **username**: 3-20 chars, `a-z 0-9 _`. Ending in `bot` is
    traditional (Telegram-style) but **not required**. BotFather checks
-   the username is free against the relay directory - so your relay URL
-   must be set and reachable first (Profile tab).
+   the username is free against the directory of the built-in hosted
+   server - no setup needed (v0.3+; a custom self-host relay set in
+   Profile is checked instead).
 5. BotFather generates the bot's keypair **on your phone**, registers the
    bot in the directory, adds it to your chats, and replies with the
    bot **token**.
@@ -89,7 +96,8 @@ bot.onMessage(async (ctx) => { await ctx.reply(`Echo: ${ctx.text}`); });
 
 ```js
 const bot = new Bot({
-  relayUrl: 'https://your-relay.example:8787',
+  // relayUrl omitted = the hosted N3xChat server (default).
+  // Set relayUrl or N3XCHAT_RELAY only to self-host (advanced).
   username: 'echobot',
   displayName: 'Echo Bot',
   keyFile: './echobot-key.json',  // created on first run, mode 0600

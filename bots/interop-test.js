@@ -3,7 +3,8 @@
  * Interop smoke test: proves the Node Bot SDK's crypto matches the app's
  * scheme (Crypto.kt) at the protocol level, through the real relay.
  *
- *   node bots/interop-test.js
+ *   node bots/interop-test.js            (spawns the local self-host relay)
+ *   RELAY_URL=https://host node bots/interop-test.js   (hosted relay)
  *
  * It spawns the relay on a scratch port, registers a simulated app user
  * (a second SDK instance with isBot:false - the SDK implements the exact
@@ -29,7 +30,9 @@ const {
 const api = require('./bot-api');
 
 const PORT = 18799;
-const RELAY = `http://localhost:${PORT}`;
+// RELAY_URL env: test against an already-running relay (e.g. the hosted
+// production relay) instead of spawning the local self-host server.
+const RELAY = process.env.RELAY_URL || `http://localhost:${PORT}`;
 let failures = 0;
 
 function check(name, cond) {
@@ -37,7 +40,7 @@ function check(name, cond) {
   if (!cond) failures++;
 }
 
-function waitFor(fn, timeoutMs = 8000) {
+function waitFor(fn, timeoutMs = 20000) {
   return new Promise((resolve, reject) => {
     const t0 = Date.now();
     const tick = async () => {
@@ -54,7 +57,7 @@ function waitFor(fn, timeoutMs = 8000) {
 
 async function main() {
   const serverPath = path.join(__dirname, '..', 'server', 'server.js');
-  const relay = spawn('node', [serverPath], { env: { ...process.env, PORT: String(PORT) }, stdio: 'pipe' });
+  const relay = process.env.RELAY_URL ? null : spawn('node', [serverPath], { env: { ...process.env, PORT: String(PORT) }, stdio: 'pipe' });
   try {
     await waitFor(async () => {
       const r = await fetch(RELAY + '/health');
@@ -185,7 +188,7 @@ async function main() {
     check('bot group reply decrypted by user with group key', groupReplyText === 'bot group reply');
     void unb64Safe;
   } finally {
-    relay.kill();
+    if (relay) relay.kill();
   }
   console.log(failures === 0 ? '\nALL INTEROP CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);
   process.exit(failures === 0 ? 0 : 1);

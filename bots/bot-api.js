@@ -26,6 +26,12 @@ const crypto = require('crypto');
 const fs = require('fs');
 
 const GROUP_INVITE_MARKER = '\u0001GROUP_INVITE:';
+// v0.3: the hosted N3xChat server. Used when neither the options, the
+// bot token, nor the N3XCHAT_RELAY env var specify a relay - bots work
+// out of the box with no self-hosted relay (Kik-style). Self-hosters
+// override with relayUrl / N3XCHAT_RELAY / a token minted against
+// their own relay.
+const DEFAULT_RELAY_URL = 'https://n3xchat-relay.n3xuskonc3ptz.workers.dev';
 const USERNAME_RE = /^[a-z0-9_]{3,20}$/;
 
 // ---------- low-level crypto (must match app Crypto.kt exactly) ----------
@@ -131,10 +137,10 @@ class Bot {
       this.username = parsed.username;
       this.pubRaw = parsed.pubRaw;
       this.privRaw = parsed.privRaw;
-      this.relayUrl = (opts.relayUrl || parsed.relayUrl || '').replace(/\/$/, '');
+      this.relayUrl = (opts.relayUrl || process.env.N3XCHAT_RELAY || parsed.relayUrl || DEFAULT_RELAY_URL).replace(/\/$/, '');
       this.displayName = opts.displayName || parsed.username;
     } else {
-      this.relayUrl = (opts.relayUrl || '').replace(/\/$/, '');
+      this.relayUrl = (opts.relayUrl || process.env.N3XCHAT_RELAY || DEFAULT_RELAY_URL).replace(/\/$/, '');
       this.username = (opts.username || '').toLowerCase();
       this.displayName = opts.displayName || this.username;
       const keyFile = opts.keyFile || './bot-key.json';
@@ -149,7 +155,7 @@ class Bot {
         fs.writeFileSync(keyFile, JSON.stringify({ pub: b64(this.pubRaw), priv: b64(this.privRaw) }), { mode: 0o600 });
       }
     }
-    if (!this.relayUrl) throw new Error('relayUrl is required (directly or via token)');
+    if (!this.relayUrl) throw new Error('relayUrl could not be resolved');
     if (!USERNAME_RE.test(this.username || '')) throw new Error('username must match ^[a-z0-9_]{3,20}$');
     this.keyHash = keyHashOf(this.pubRaw);
   }
