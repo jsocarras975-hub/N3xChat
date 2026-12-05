@@ -59,6 +59,27 @@ object Crypto {
         return SecretKeySpec(keyBytes, "AES")
     }
 
+    /** v0.2: a raw AES-256 key (used as a group key) from raw bytes. */
+    fun rawKey(keyBytes: ByteArray): SecretKeySpec {
+        require(keyBytes.size == 32) { "raw key must be 32 bytes" }
+        return SecretKeySpec(keyBytes, "AES")
+    }
+
+    fun rawKeyB64(keyB64: String): SecretKeySpec = rawKey(unb64(keyB64))
+
+    /** v0.2: generate a fresh random 32-byte group key, base64-encoded. */
+    fun newGroupKeyB64(): String {
+        val bytes = ByteArray(32)
+        random.nextBytes(bytes)
+        return b64(bytes)
+    }
+
+    fun newGroupId(): String {
+        val bytes = ByteArray(16)
+        random.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
     data class Sealed(val nonce: ByteArray, val ciphertext: ByteArray)
 
     fun encrypt(key: SecretKeySpec, plaintext: String): Sealed {

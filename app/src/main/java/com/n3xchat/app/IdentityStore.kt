@@ -25,7 +25,28 @@ class IdentityStore(context: Context) {
         private const val K_PUB = "public_key"
         private const val K_PRIV = "private_key_enc"
         private const val K_RELAY = "relay_url"
+        private const val K_USERNAME = "username"
+        private const val K_BIO = "bio"
+        private const val K_AVATAR_EMOJI = "avatar_emoji"
+        private const val K_AVATAR_COLOR = "avatar_color"
     }
+
+    /** Kik-style @username. Empty means NOT in the directory (opt-in). */
+    var username: String
+        get() = prefs.getString(K_USERNAME, "") ?: ""
+        set(value) = prefs.edit().putString(K_USERNAME, value.trim().removePrefix("@").lowercase()).apply()
+
+    var bio: String
+        get() = prefs.getString(K_BIO, "") ?: ""
+        set(value) = prefs.edit().putString(K_BIO, value).apply()
+
+    var avatarEmoji: String
+        get() = prefs.getString(K_AVATAR_EMOJI, "😀") ?: "😀"
+        set(value) = prefs.edit().putString(K_AVATAR_EMOJI, value).apply()
+
+    var avatarColor: String
+        get() = prefs.getString(K_AVATAR_COLOR, "#22D3EE") ?: "#22D3EE"
+        set(value) = prefs.edit().putString(K_AVATAR_COLOR, value).apply()
 
     val hasIdentity: Boolean get() = prefs.contains(K_PUB)
 
@@ -62,6 +83,24 @@ class IdentityStore(context: Context) {
     }
 
     fun myKeyHash(): String = Crypto.keyHash(publicKey ?: error("no identity"))
+
+    /** Encrypts an arbitrary secret (e.g. a created bot's private key) with
+     *  the same Android Keystore key that protects the user's own private
+     *  key. Returns base64(iv + ciphertext). */
+    fun encryptSecret(secret: ByteArray): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, keystoreKey())
+        return Crypto.b64(cipher.iv + cipher.doFinal(secret))
+    }
+
+    fun decryptSecret(sealedB64: String): ByteArray {
+        val sealed = Crypto.unb64(sealedB64)
+        val iv = sealed.copyOfRange(0, 12)
+        val ct = sealed.copyOfRange(12, sealed.size)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, keystoreKey(), GCMParameterSpec(128, iv))
+        return cipher.doFinal(ct)
+    }
 
     private fun keystoreKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

@@ -2,34 +2,41 @@
 /*
  * N3xChat relay - a tiny store-and-forward server.
  *
- * What it does:
+ * v0.1 routes (unchanged, backward compatible):
  *   - Clients "register" with the SHA-256 hash of their public key.
  *   - A sender POSTs an encrypted envelope addressed to a recipient's
  *     key hash.
  *   - A recipient GETs their pending envelopes; the server deletes them
  *     as they are delivered.
  *
- * What it NEVER sees: plaintext messages, private keys, or display names.
- * Envelopes are just { from: keyHash, nonce, ciphertext, ts } - the
- * ciphertext is AES-256-GCM output from the app and is opaque here.
+ * v0.2 additions:
+ *   - Username directory (OPT-IN): users who choose a username publish
+ *     { username, keyHash, pubKey, displayName, bio } so others can find
+ *     and add them without an invite code. The relay therefore DOES learn
+ *     username/display name/public key for directory users only.
+ *   - Public group listings: { groupId, name, topic, creatorKeyHash,
+ *     groupKeyB64, members }. The group key is published on purpose so
+ *     anyone can join - public groups are NOT private.
  *
- * Storage is in-memory on purpose for v1: restart = pending envelopes are
- * gone (senders' apps keep their local history; undelivered messages are
- * simply lost). Run it behind HTTPS (a reverse proxy or a host that gives
- * you TLS) before real use - the app expects an https:// relay URL.
+ * Storage is in-memory on purpose: restart = pending envelopes, directory
+ * entries and public group listings are gone (apps re-register on start).
+ * Run it behind HTTPS before real use.
  *
  * Run:  node server.js          (PORT env var, default 8787)
  */
 const http = require('http');
 
 const PORT = process.env.PORT || 8787;
-const MAX_BODY = 256 * 1024;        // bytes per request
-const MAX_CIPHERTEXT = 200 * 1000;  // base64 chars per envelope
-const MAX_INBOX = 1000;             // envelopes per recipient
+const MAX_BODY = 256 * 1024;
+const MAX_CIPHERTEXT = 200 * 1000;
+const MAX_INBOX = 1000;
 const KEY_HASH_RE = /^[0-9a-f]{64}$/;
+const USERNAME_RE = /^[a-z0-9_]{3,20}$/;
 
 const inboxes = new Map(); // keyHash -> [envelope]
 const knownKeys = new Set();
+const directory = new Map(); // username -> {username, keyHash, pubKey, displayName, bio}
+const publicGroups = new Map(); // groupId -> {groupId, name, topic, creatorKeyHash, groupKeyB64, members:[{keyHash, displayName}]}
 
 function sendJson(res, code, obj) {
   const body = JSON.stringify(obj);
@@ -59,11 +66,15 @@ function readJson(req, res, cb) {
   req.on('error', () => {});
 }
 
+function cleanStr(v, max) {
+  return typeof v === 'string' ? v.slice(0, max) : '';
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
 
   if (req.method === 'GET' && url.pathname === '/health') {
-    return sendJson(res, 200, { ok: true, service: 'n3xchat-relay', keys: knownKeys.size });
+    return sendJson(res, 200, { ok: true, service: 'n3xchat-relay', keys: knownKeys.size, directory: directory.size, publicGroups: publicGroups.size });
   }
 
   if (req.method === 'POST' && url.pathname === '/register') {
@@ -104,6 +115,143 @@ const server = http.createServer((req, res) => {
     const messages = inboxes.get(keyHash) || [];
     inboxes.set(keyHash, []); // delete on fetch
     return sendJson(res, 200, { messages });
+  }
+
+  // ---- v0.2: username directory ----
+  if (req.method === 'POST' && url.pathname === '/directory/register') {
+    return readJson(req, res, (body) => {
+      const username = cleanStr(body.username, 20).toLowerCase();
+      if (!USERNAME_RE.test(username)) {
+        return sendJson(res, 400, { error: 'username must match ^[a-z0-9_]{3,20}$' });
+      }
+      if (!KEY_HASH_RE.test(body.keyHash || '')) {
+        return sendJson(res, 400, { error: 'keyHash must be a sha256 hex string' });
+      }
+      if (typeof body.pubKey !== 'string' || body.pubKey.length === 0 || body.pubKey.length > 200) {
+        return sendJson(res, 400, { error: 'pubKey must be a base64 string' });
+      }
+      const existing = directory.get(username);
+      if (existing && existing.keyHash !== body.keyHash) {
+        return sendJson(res, 409, { error: 'username taken' });
+      }
+      // Bots may publish a command list ([{command, description}]); the app
+      // shows these as quick chips in the bot chat. Self-serve: no approval,
+      // no allowlist - bot registration works exactly like user registration.
+      let commands = [];
+      if (Array.isArray(body.commands)) {
+        commands = body.commands.slice(0, 20).filter((c) =>
+          c && /^[a-z0-9_]{1,32}$/.test(c.command || '')).map((c) => ({
+          command: c.command,
+          description: cleanStr(c.description, 100),
+        }));
+      }
+      const entry = {
+        username,
+        keyHash: body.keyHash,
+        pubKey: body.pubKey,
+        displayName: cleanStr(body.displayName, 60),
+        bio: cleanStr(body.bio, 200),
+        isBot: body.isBot === true,
+        commands,
+        ownerKeyHash: KEY_HASH_RE.test(body.ownerKeyHash || '') ? body.ownerKeyHash : '',
+      };
+      directory.set(username, entry);
+      knownKeys.add(body.keyHash);
+      sendJson(res, 200, { ok: true, entry });
+    });
+  }
+
+  // v0.2 BotFather: remove a directory entry. The caller must present the
+  // entry's own keyHash (i.e. the bot/user identity itself) - a mismatched
+  // keyHash cannot delete someone else's entry.
+  if (req.method === 'POST' && url.pathname === '/directory/remove') {
+    return readJson(req, res, (body) => {
+      const username = cleanStr(body.username, 20).toLowerCase();
+      const entry = directory.get(username);
+      if (!entry) return sendJson(res, 404, { error: 'not found' });
+      if (entry.keyHash !== body.keyHash) {
+        return sendJson(res, 403, { error: 'keyHash does not match this entry' });
+      }
+      directory.delete(username);
+      sendJson(res, 200, { ok: true });
+    });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/directory/lookup') {
+    const username = (url.searchParams.get('username') || '').toLowerCase();
+    const entry = directory.get(username);
+    if (!entry) return sendJson(res, 404, { error: 'not found' });
+    return sendJson(res, 200, { entry });
+  }
+
+  // v0.2 bot support: resolve a directory entry by key hash. Bots use this
+  // to learn a sender's public key so they can derive the pairwise key and
+  // reply. Only directory (opt-in) users can be resolved this way.
+  if (req.method === 'GET' && url.pathname === '/directory/byhash') {
+    const keyHash = url.searchParams.get('keyHash') || '';
+    for (const entry of directory.values()) {
+      if (entry.keyHash === keyHash) return sendJson(res, 200, { entry });
+    }
+    return sendJson(res, 404, { error: 'not found' });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/directory/search') {
+    const q = (url.searchParams.get('q') || '').toLowerCase();
+    if (!q) return sendJson(res, 200, { results: [] });
+    const results = [];
+    for (const entry of directory.values()) {
+      if (entry.username.includes(q) || entry.displayName.toLowerCase().includes(q)) {
+        results.push(entry);
+        if (results.length >= 20) break;
+      }
+    }
+    return sendJson(res, 200, { results });
+  }
+
+  // ---- v0.2: public groups ----
+  if (req.method === 'POST' && url.pathname === '/groups/public') {
+    return readJson(req, res, (body) => {
+      const groupId = cleanStr(body.groupId, 80);
+      if (!groupId || typeof body.groupKeyB64 !== 'string' || body.groupKeyB64.length === 0) {
+        return sendJson(res, 400, { error: 'groupId and groupKeyB64 required' });
+      }
+      if (!KEY_HASH_RE.test(body.creatorKeyHash || '')) {
+        return sendJson(res, 400, { error: 'creatorKeyHash must be a sha256 hex string' });
+      }
+      const existing = publicGroups.get(groupId);
+      const members = existing ? existing.members : [];
+      const group = {
+        groupId,
+        name: cleanStr(body.name, 80) || (existing ? existing.name : 'Group'),
+        topic: cleanStr(body.topic, 80),
+        creatorKeyHash: body.creatorKeyHash,
+        groupKeyB64: body.groupKeyB64,
+        members,
+      };
+      publicGroups.set(groupId, group);
+      sendJson(res, 200, { ok: true, group });
+    });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/groups/public/join') {
+    return readJson(req, res, (body) => {
+      const group = publicGroups.get(cleanStr(body.groupId, 80));
+      if (!group) return sendJson(res, 404, { error: 'group not found' });
+      if (!KEY_HASH_RE.test(body.keyHash || '')) {
+        return sendJson(res, 400, { error: 'keyHash must be a sha256 hex string' });
+      }
+      if (!group.members.some((m) => m.keyHash === body.keyHash)) {
+        group.members.push({ keyHash: body.keyHash, displayName: cleanStr(body.displayName, 60) });
+      } else {
+        const m = group.members.find((x) => x.keyHash === body.keyHash);
+        if (m && body.displayName) m.displayName = cleanStr(body.displayName, 60);
+      }
+      sendJson(res, 200, { ok: true, group });
+    });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/groups/public') {
+    return sendJson(res, 200, { groups: Array.from(publicGroups.values()) });
   }
 
   sendJson(res, 404, { error: 'not found' });

@@ -4,14 +4,47 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 
 data class Envelope(val from: String, val nonceB64: String, val ciphertextB64: String, val ts: Long)
 
+data class BotCommand(val command: String, val description: String)
+
+data class DirectoryEntry(
+    val username: String,
+    val keyHash: String,
+    val pubKeyB64: String,
+    val displayName: String,
+    val bio: String,
+    val isBot: Boolean = false,
+    val commands: List<BotCommand> = emptyList(),
+    val ownerKeyHash: String = "",
+) {
+    /** Commands as a JSON array string, for local storage on the Contact. */
+    fun commandsJson(): String {
+        val arr = JSONArray()
+        for (c in commands) {
+            arr.put(JSONObject().put("command", c.command).put("description", c.description))
+        }
+        return if (commands.isEmpty()) "" else arr.toString()
+    }
+}
+
+data class PublicGroupListing(
+    val groupId: String,
+    val name: String,
+    val topic: String,
+    val creatorKeyHash: String,
+    val groupKeyB64: String,
+    val members: List<GroupMember>,
+)
+
 /**
- * Talks to the N3xChat relay: a store-and-forward box that only ever sees
- * public-key hashes and ciphertext. Every call is best-effort - if the relay
- * URL is still the placeholder or the server is down, calls fail quietly and
- * the app keeps working locally.
+ * Talks to the N3xChat relay: a store-and-forward box. The v0.1 routes only
+ * ever see public-key hashes and ciphertext. The v0.2 directory and public
+ * group routes are opt-in and DO publish profile/group data (see README).
+ * Every call is best-effort - if the relay URL is still the placeholder or
+ * the server is down, calls fail quietly and the app keeps working locally.
  */
 class RelayClient(private val baseUrl: String) {
 
@@ -24,16 +57,44 @@ class RelayClient(private val baseUrl: String) {
         return conn
     }
 
-    private fun post(path: String, body: JSONObject): Boolean {
+    /** POST and return the HTTP status code (0 on network failure). */
+    private fun postCode(path: String, body: JSONObject): Int {
         return try {
             val conn = open(path, "POST")
             conn.doOutput = true
             conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-            conn.responseCode in 200..299
+            conn.responseCode
         } catch (e: Exception) {
-            false
+            0
         }
     }
+
+    private fun post(path: String, body: JSONObject): Boolean = postCode(path, body) in 200..299
+
+    /** POST and return the parsed JSON body on 2xx, else null. */
+    private fun postJson(path: String, body: JSONObject): JSONObject? {
+        return try {
+            val conn = open(path, "POST")
+            conn.doOutput = true
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) return null
+            JSONObject(conn.inputStream.bufferedReader().readText())
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun getJson(path: String): JSONObject? {
+        return try {
+            val conn = open(path, "GET")
+            if (conn.responseCode !in 200..299) return null
+            JSONObject(conn.inputStream.bufferedReader().readText())
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
 
     fun register(keyHash: String): Boolean =
         post("/register", JSONObject().put("keyHash", keyHash))
@@ -69,5 +130,127 @@ class RelayClient(private val baseUrl: String) {
         } catch (e: Exception) {
             emptyList()
         }
+    }
+
+    // ---- v0.2 directory ----
+
+    /** Returns HTTP status: 200 ok (created or updated), 409 username taken, 0 network. */
+    fun registerDirectory(entry: DirectoryEntry): Int {
+        val cmds = JSONArray()
+        for (c in entry.commands) {
+            cmds.put(JSONObject().put("command", c.command).put("description", c.description))
+        }
+        return postCode(
+            "/directory/register",
+            JSONObject()
+                .put("username", entry.username)
+                .put("keyHash", entry.keyHash)
+                .put("pubKey", entry.pubKeyB64)
+                .put("displayName", entry.displayName)
+                .put("bio", entry.bio)
+                .put("isBot", entry.isBot)
+                .put("commands", cmds)
+                .put("ownerKeyHash", entry.ownerKeyHash),
+        )
+    }
+
+    /** Removes a directory entry; the relay requires the entry's own keyHash. */
+    fun removeDirectory(username: String, keyHash: String): Int =
+        postCode(
+            "/directory/remove",
+            JSONObject().put("username", username).put("keyHash", keyHash),
+        )
+
+    fun lookupDirectory(username: String): DirectoryEntry? {
+        val o = getJson("/directory/lookup?username=${enc(username)}") ?: return null
+        val e = o.optJSONObject("entry") ?: return null
+        return entryFrom(e)
+    }
+
+    fun searchDirectory(query: String): List<DirectoryEntry> {
+        val o = getJson("/directory/search?q=${enc(query)}") ?: return emptyList()
+        val arr = o.optJSONArray("results") ?: return emptyList()
+        val out = mutableListOf<DirectoryEntry>()
+        for (i in 0 until arr.length()) entryFrom(arr.getJSONObject(i))?.let { out += it }
+        return out
+    }
+
+    private fun entryFrom(o: JSONObject): DirectoryEntry? {
+        val pub = o.optString("pubKey", "")
+        if (pub.isEmpty()) return null
+        val cmds = mutableListOf<BotCommand>()
+        val arr = o.optJSONArray("commands")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val c = arr.getJSONObject(i)
+                val name = c.optString("command", "")
+                if (name.isNotEmpty()) cmds += BotCommand(name, c.optString("description", ""))
+            }
+        }
+        return DirectoryEntry(
+            username = o.optString("username", ""),
+            keyHash = o.optString("keyHash", ""),
+            pubKeyB64 = pub,
+            displayName = o.optString("displayName", ""),
+            bio = o.optString("bio", ""),
+            isBot = o.optBoolean("isBot", false),
+            commands = cmds,
+            ownerKeyHash = o.optString("ownerKeyHash", ""),
+        )
+    }
+
+    // ---- v0.2 public groups ----
+
+    fun publishPublicGroup(group: GroupChat, creatorKeyHash: String): Boolean =
+        post(
+            "/groups/public",
+            JSONObject()
+                .put("groupId", group.groupId)
+                .put("name", group.name)
+                .put("topic", group.topic)
+                .put("creatorKeyHash", creatorKeyHash)
+                .put("groupKeyB64", group.groupKeyB64),
+        )
+
+    fun joinPublicGroup(groupId: String, keyHash: String, displayName: String): PublicGroupListing? {
+        val o = postJson(
+            "/groups/public/join",
+            JSONObject().put("groupId", groupId).put("keyHash", keyHash).put("displayName", displayName),
+        ) ?: return null
+        val g = o.optJSONObject("group") ?: return null
+        return listingFrom(g)
+    }
+
+    fun fetchPublicGroups(): List<PublicGroupListing> {
+        val o = getJson("/groups/public") ?: return emptyList()
+        val arr = o.optJSONArray("groups") ?: return emptyList()
+        val out = mutableListOf<PublicGroupListing>()
+        for (i in 0 until arr.length()) listingFrom(arr.getJSONObject(i))?.let { out += it }
+        return out
+    }
+
+    private fun listingFrom(o: JSONObject): PublicGroupListing? {
+        val groupId = o.optString("groupId", "")
+        val key = o.optString("groupKeyB64", "")
+        if (groupId.isEmpty() || key.isEmpty()) return null
+        val members = mutableListOf<GroupMember>()
+        val arr = o.optJSONArray("members")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val m = arr.getJSONObject(i)
+                val hash = m.optString("keyHash", "")
+                if (hash.isNotEmpty()) {
+                    members += GroupMember(groupId, hash, m.optString("displayName", "Member"), "")
+                }
+            }
+        }
+        return PublicGroupListing(
+            groupId = groupId,
+            name = o.optString("name", "Group"),
+            topic = o.optString("topic", ""),
+            creatorKeyHash = o.optString("creatorKeyHash", ""),
+            groupKeyB64 = key,
+            members = members,
+        )
     }
 }

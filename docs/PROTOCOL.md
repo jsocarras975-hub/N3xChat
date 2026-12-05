@@ -1,0 +1,100 @@
+# N3xChat protocol (v0.2)
+
+**This protocol is open.** Anyone may build bots, alternative clients, or
+relay-compatible servers against this spec without permission, accounts,
+or approval. This document plus `bots/bot-api.js` (a working reference
+implementation) are enough to interoperate.
+
+## Identity
+
+- Each participant (person or bot) has an **X25519 keypair**, generated
+  locally. Raw keys are 32 bytes; on the wire they are standard base64.
+- `keyHash = lowercase hex SHA-256(raw public key)` - the participant's
+  stable address on the relay.
+- A **bot token** (issued by the in-app N3x BotFather chat, or built by
+  any tool) is `n3xbot1_` + base64url(JSON `{v:1, username, pub, priv,
+  relay}`) with keys base64. A token is just a portable encoding of a
+  keypair - there is no token server and no central registry.
+
+## Cryptography (must match exactly)
+
+- Pairwise key: `SHA-256( X25519 ECDH(myPriv, theirPub) )` used as an
+  AES-256 key. (Node: `crypto.diffieHellman` on `x25519` keys returns
+  the raw 32-byte shared secret.)
+- Message encryption: **AES-256-GCM**, fresh random 12-byte nonce per
+  message. Ciphertext bytes = `cipher output || 16-byte GCM tag` (the
+  layout Java's `Cipher.doFinal` produces; in Node, append
+  `cipher.getAuthTag()`).
+- Group key: a random 32-byte AES key, distributed to members inside a
+  pairwise-encrypted invite (below); group payloads are encrypted with
+  it using the same AES-256-GCM layout.
+- There is **no double ratchet** (not the Signal protocol): one pairwise
+  key per pair, uniqueness from per-message nonces.
+
+## Relay HTTP API
+
+Base URL is wherever a relay runs (the app and bots are configured with
+it). All bodies are JSON. Storage is in-memory; a restart drops
+undelivered envelopes, directory entries, and public group listings
+(clients re-register on start).
+
+| Route | Body / params | Result |
+|---|---|---|
+| `GET /health` | - | `{ok, service, keys, directory, publicGroups}` |
+| `POST /register` | `{keyHash}` | notes that a key exists |
+| `POST /send` | `{to, from, nonce, ciphertext}` (keyHashes hex; nonce/ciphertext base64) | queues one envelope for `to` |
+| `GET /inbox/:keyHash` | - | `{messages:[{from, nonce, ciphertext, ts}]}` - **deletes on fetch** |
+| `POST /directory/register` | `{username, keyHash, pubKey, displayName, bio, isBot, commands, ownerKeyHash}` | creates/updates a directory entry. Username must match `^[a-z0-9_]{3,20}$`. `409` if the username belongs to a different keyHash; the same keyHash may update its own entry. `commands` (bots): up to 20 `{command, description}`, command `^[a-z0-9_]{1,32}$`. `ownerKeyHash` optional (BotFather sets it to the creator's keyHash). |
+| `GET /directory/lookup?username=X` | - | `{entry}` or `404` |
+| `GET /directory/search?q=X` | - | `{results:[entry...]}` up to 20, username/display-name substring |
+| `GET /directory/byhash?keyHash=H` | - | `{entry}` or `404` - resolve a sender's public key (bots use this to reply) |
+| `POST /directory/remove` | `{username, keyHash}` | deletes the entry **only if** `keyHash` matches the entry's own keyHash (`403` otherwise, `404` if absent) |
+| `POST /groups/public` | `{groupId, name, topic, creatorKeyHash, groupKeyB64}` | creates/updates a public group listing (members preserved) |
+| `POST /groups/public/join` | `{groupId, keyHash, displayName}` | adds a member, returns `{group}` |
+| `GET /groups/public` | - | `{groups:[{groupId, name, topic, creatorKeyHash, groupKeyB64, members:[{keyHash, displayName}]}]}` |
+
+A directory *entry* is `{username, keyHash, pubKey, displayName, bio,
+isBot, commands, ownerKeyHash}`.
+
+## Message payloads (the decrypted plaintext of an envelope)
+
+1:1 messages (pairwise-encrypted):
+
+| Payload | Meaning |
+|---|---|
+| any text not starting with `{` or the invite marker | plain text message (v0.1 format; still canonical for text) |
+| `{"kind":"sticker","text":"<emoji>"}` | sticker |
+| `{"kind":"text"|"sticker","text":"...","buttons":[{"label":"...","data":"..."}]}` | message with inline buttons (bots) |
+| `{"type":"callback","data":"...","label":"...","from":"<keyHash>"}` | button tap, user -> bot |
+| `"\u0001GROUP_INVITE:" + JSON` | group invite control payload (never displayed) |
+
+Group invite JSON: `{type:"group_invite", groupId, groupName,
+groupKeyB64, isPublic, topic, members:[{keyHash, displayName, pub}]}`.
+
+Group messages are a JSON payload encrypted with the **group key**, then
+fanned out as ordinary relay envelopes (one per member):
+
+`{type:"group", groupId, senderName, senderHash, text,
+kind:"text"|"sticker", ts}`
+
+Receivers route an envelope by trying, in order: (1) each known group
+key - a successful decrypt whose `groupId` matches routes it to that
+group; (2) the pairwise key for the sender (unknown senders are
+dropped).
+
+**Public groups are not private:** their `groupKeyB64` is published in
+the listing so anyone can join, read, and post.
+
+**Bot group copies:** when a group member who is a bot is also the
+sender's contact, the app additionally sends that bot a pairwise copy of
+every group message as plain text `"[Group: <name>] <sender>: <text>"`
+(stickers: `"... [sticker] <emoji>"`), so pairwise-only bots receive the
+full group feed. This is full-rights behavior: bots in a group receive
+all group messages, not only mentions.
+
+## Directory privacy tradeoff
+
+The relay learns nothing about invite-only users beyond key hashes and
+ciphertext. Directory registration is opt-in and publishes username,
+display name, bio, public key (and for bots: command list, owner hash)
+to anyone who queries the relay.
