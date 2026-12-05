@@ -1,0 +1,1 @@
+{"description":"Store-and-forward relay for N3xChat. Sees only public-key hashes and ciphertext.","license":"MIT","main":"server.js","name":"n3xchat-relay","scripts":{"start":"node server.js"},"version":"0.1.0"}
